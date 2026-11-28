@@ -592,17 +592,29 @@ retry:
 			goto retry
 		}
 	} else {
-		for i := range bufs {
-			(*msgs)[i].Addr = ua
-			(*msgs)[i].Buffers[0] = bufs[i][offset:]
-			setSrcControl(&(*msgs)[i].OOB, standardEndpoint)
-		}
+		preparePlainMessages(*msgs, bufs, offset, ua, standardEndpoint)
 		err = s.send(conn, br, (*msgs)[:len(bufs)])
 	}
 	if retried {
 		return ErrUDPGSODisabled{onLaddr: conn.LocalAddr().String(), RetryErr: err}
 	}
 	return err
+}
+
+// preparePlainMessages fills one plain (non-GSO) message per packet.
+//
+// It must TRUNCATE each message's buffer list to the single packet. The offload branch that runs
+// first hands coalesceMessages the same message set and fills Buffers with one entry per segment, so
+// when GSO is disabled and the send is retried, leaving those entries in place makes WriteBatch send
+// each coalesced message's tail a second time. Resetting Buffers[0] alone is not enough - that was
+// the defect the round-08 review found (R1-02).
+func preparePlainMessages(msgs []ipv6.Message, bufs [][]byte, offset int, ua *net.UDPAddr, ep *StdNetEndpoint) {
+	for i := range bufs {
+		msgs[i].Addr = ua
+		msgs[i].Buffers = msgs[i].Buffers[:1]
+		msgs[i].Buffers[0] = bufs[i][offset:]
+		setSrcControl(&msgs[i].OOB, ep)
+	}
 }
 
 func (s *StdNetBind) SetReservedForEndpoint(destination netip.AddrPort, reserved [3]byte) {
