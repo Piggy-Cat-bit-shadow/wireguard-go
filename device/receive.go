@@ -28,7 +28,12 @@ type QueueHandshakeElement struct {
 }
 
 type QueueInboundElement struct {
-	buffer   *[MaxMessageSize]byte
+	// buffer is the payload storage for this element. It is a slice so a compact (right-sized)
+	// allocation can be handed to the same field; slot is the pool slot it came from, kept as the
+	// original pointer because returning storage to the message pool needs the pointer, not a slice.
+	// slot is nil for an element whose storage did not come from that pool.
+	buffer   []byte
+	slot     *[MaxMessageSize]byte
 	packet   []byte
 	counter  uint64
 	keypair  *Keypair
@@ -54,6 +59,7 @@ type QueueInboundElementsContainer struct {
 // It also reduces the possible collateral damage from use-after-free bugs.
 func (elem *QueueInboundElement) clearPointers() {
 	elem.buffer = nil
+	elem.slot = nil
 	elem.packet = nil
 	elem.keypair = nil
 	elem.endpoint = nil
@@ -240,7 +246,8 @@ func (device *Device) RoutineReceiveIncoming(
 				peer := value.peer
 				elem := device.GetInboundElement()
 				elem.packet = packet
-				elem.buffer = bufsArrs[i]
+				elem.slot = bufsArrs[i]
+				elem.buffer = bufsArrs[i][:]
 				elem.keypair = keypair
 				elem.endpoint = endpoints[i]
 				elem.counter = 0
@@ -306,7 +313,7 @@ func (device *Device) RoutineReceiveIncoming(
 				device.queue.decryption.c <- elemsContainer
 			} else {
 				for _, elem := range elemsContainer.elems {
-					device.PutMessageBuffer(elem.buffer)
+					device.PutMessageBuffer(elem.slot)
 					device.PutInboundElement(elem)
 				}
 				device.PutInboundElementsContainer(elemsContainer)
@@ -661,7 +668,7 @@ func (peer *Peer) processInboundContainer(elemsContainer *QueueInboundElementsCo
 		}
 	}
 	for _, elem := range elems {
-		device.PutMessageBuffer(elem.buffer)
+		device.PutMessageBuffer(elem.slot)
 		device.PutInboundElement(elem)
 	}
 }
