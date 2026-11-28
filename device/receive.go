@@ -20,6 +20,24 @@ import (
 	"golang.org/x/net/ipv6"
 )
 
+// lx02CompactThreshold is how much of a slot a packet may use before copying is worth it.
+//
+// A copy costs about 15 ns for 1400 bytes (round-08 audit), so the trade is only worth making when the
+// slot being released is much larger than the packet.
+const lx02CompactThreshold = MaxMessageSize / 8
+
+// lx02CompactEligible reports whether a received packet should be copied into a right-sized buffer.
+//
+// MaxMessageSize is per target: 65,535 on the default and Android builds, 2,016 on Windows and 1,700 on
+// iOS. B lane's condition is that the compact path only applies where the slot is big enough to waste; on
+// the tight targets the copy would cost more than it saves, so they keep the slot-in-place path exactly.
+func lx02CompactEligible(size int) bool {
+	if MaxMessageSize <= 2048 {
+		return false
+	}
+	return size > 0 && size <= lx02CompactThreshold
+}
+
 type QueueHandshakeElement struct {
 	msgType  uint32
 	packet   []byte
@@ -245,9 +263,20 @@ func (device *Device) RoutineReceiveIncoming(
 				// create work element
 				peer := value.peer
 				elem := device.GetInboundElement()
-				elem.packet = packet
-				elem.slot = bufsArrs[i]
-				elem.buffer = bufsArrs[i][:]
+				if lx02CompactEligible(size) {
+					// The payload is a fraction of the slot, so copy it out and let the slot go back to
+					// the pool now instead of travelling through the queue with 64 KiB attached.
+					compact := make([]byte, size)
+					copy(compact, packet)
+					elem.buffer = compact
+					elem.packet = compact
+					elem.slot = nil
+					device.PutMessageBuffer(bufsArrs[i])
+				} else {
+					elem.packet = packet
+					elem.slot = bufsArrs[i]
+					elem.buffer = bufsArrs[i][:]
+				}
 				elem.keypair = keypair
 				elem.endpoint = endpoints[i]
 				elem.counter = 0
