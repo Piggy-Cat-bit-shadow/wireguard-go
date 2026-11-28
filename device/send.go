@@ -442,7 +442,10 @@ func (device *Device) RoutineReadFromTUN() {
 	device.log.Verbosef("Routine: TUN reader - started")
 
 	var (
-		batchSize   = device.BatchSize()
+		// The reader fills at most tun.BatchSize() slots per Read; sizing by the DEVICE batch (the max
+		// of bind and tun) allocated 127 buffers that a one-packet TUN never writes - 8.4 KiB of live
+		// memory per device times the number of slots, measured by the round-08 audit (LX03).
+		batchSize   = tunBatchSizeForRead(device.tun.device)
 		readErr     error
 		elems       = make([]*QueueOutboundElement, batchSize)
 		bufs        = make([][]byte, batchSize)

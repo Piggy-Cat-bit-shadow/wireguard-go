@@ -439,6 +439,22 @@ func (device *Device) BatchSize() int {
 	return size
 }
 
+// tunBatchSizeForRead is what the TUN reader may fill: the TUN's own batch size, never the device's.
+//
+// Device.BatchSize() is the max of the bind and TUN batch sizes, which is the right number for the
+// memory pools that must satisfy BOTH sides. The TUN reader is one side only, and a platform whose TUN
+// reports a batch of 1 leaves every other slot allocated and never written.
+func tunBatchSizeForRead(tunDevice tun.Device) int {
+	if tunDevice == nil {
+		return 1
+	}
+	size := tunDevice.BatchSize()
+	if size < 1 {
+		return 1
+	}
+	return size
+}
+
 // AllowedIPs returns the device's allowed IPs routing table.
 func (device *Device) AllowedIPs() *AllowedIPs {
 	return &device.allowedips
