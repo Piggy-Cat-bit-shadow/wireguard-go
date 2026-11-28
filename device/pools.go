@@ -104,6 +104,13 @@ func (device *Device) GetMessageBuffer() *[MaxMessageSize]byte {
 }
 
 func (device *Device) PutMessageBuffer(msg *[MaxMessageSize]byte) {
+	if msg == nil {
+		// A container can carry slots it never filled, and the GC-time drain in channels.go returns
+		// every slot it sees. A typed nil stored here is handed out by the next Get and sliced by the
+		// receive loop, which panics far away from the cause. Dropping it costs one allocation later;
+		// storing it costs a crash.
+		return
+	}
 	device.pool.messageBuffers.Put(msg)
 }
 
