@@ -28,6 +28,9 @@ const lx02CompactThreshold = MaxMessageSize / 8
 
 // lx02CompactEligible reports whether a received packet should be copied into a right-sized buffer.
 //
+// NOT WIRED YET: the copy it describes was reverted after the Linux end-to-end run failed. The predicate and
+// its tests stay so the next attempt starts from the same gating decision, but nothing calls it.
+//
 // MaxMessageSize is per target: 65,535 on the default and Android builds, 2,016 on Windows and 1,700 on
 // iOS. B lane's condition is that the compact path only applies where the slot is big enough to waste; on
 // the tight targets the copy would cost more than it saves, so they keep the slot-in-place path exactly.
@@ -263,20 +266,13 @@ func (device *Device) RoutineReceiveIncoming(
 				// create work element
 				peer := value.peer
 				elem := device.GetInboundElement()
-				if lx02CompactEligible(size) {
-					// The payload is a fraction of the slot, so copy it out and let the slot go back to
-					// the pool now instead of travelling through the queue with 64 KiB attached.
-					compact := make([]byte, size)
-					copy(compact, packet)
-					elem.buffer = compact
-					elem.packet = compact
-					elem.slot = nil
-					device.PutMessageBuffer(bufsArrs[i])
-				} else {
-					elem.packet = packet
-					elem.slot = bufsArrs[i]
-					elem.buffer = bufsArrs[i][:]
-				}
+				// LX02 step 2 (the compact copy) is REVERTED: on Linux, where MaxMessageSize is 65535 and the
+				// branch is actually taken, the AmneziaWG end-to-end test times out waiting for the packet.
+				// The Windows suite could not show this because the branch is never taken there. The
+				// representation below (buffer + slot) is step 1 and is behaviour-neutral.
+				elem.packet = packet
+				elem.slot = bufsArrs[i]
+				elem.buffer = bufsArrs[i][:]
 				elem.keypair = keypair
 				elem.endpoint = endpoints[i]
 				elem.counter = 0
