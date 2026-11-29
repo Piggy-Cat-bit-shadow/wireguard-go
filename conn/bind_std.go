@@ -611,6 +611,12 @@ retry:
 func preparePlainMessages(msgs []ipv6.Message, bufs [][]byte, offset int, ua *net.UDPAddr, ep *StdNetEndpoint) {
 	for i := range bufs {
 		msgs[i].Addr = ua
+		// Drop the references BEFORE shortening the length. putMessages walks the current length, so an
+		// entry left behind the new length is never cleared and keeps its packet buffer alive; that is
+		// the residual the round-08 review found on this line (R1-02).
+		for j := 1; j < len(msgs[i].Buffers); j++ {
+			msgs[i].Buffers[j] = nil
+		}
 		msgs[i].Buffers = msgs[i].Buffers[:1]
 		msgs[i].Buffers[0] = bufs[i][offset:]
 		setSrcControl(&msgs[i].OOB, ep)
