@@ -12,7 +12,7 @@ import (
 // Peer.Stop, so a drained pipeline left its writer asleep forever.
 func TestReleaseWakesAParkedWriter(t *testing.T) {
 	var peer Peer
-	peer.isRunning.Store(true)
+	peer.runningState.isRunning.Store(true)
 	peer.queuedOutboundPackets.Store(maxQueuedOutboundPackets)
 
 	done := make(chan bool, 1)
@@ -53,7 +53,7 @@ func TestReleaseWakesAParkedWriter(t *testing.T) {
 // slot while the backlog is still over the cap must not let a new packet in.
 func TestReleaseAboveTheCapKeepsTheWriterParked(t *testing.T) {
 	var peer Peer
-	peer.isRunning.Store(true)
+	peer.runningState.isRunning.Store(true)
 	peer.queuedOutboundPackets.Store(maxQueuedOutboundPackets + 4)
 
 	done := make(chan bool, 1)
@@ -97,7 +97,7 @@ func TestReleaseAboveTheCapKeepsTheWriterParked(t *testing.T) {
 // TestStopStillWakesAParkedWriter keeps the shutdown path pinned.
 func TestStopStillWakesAParkedWriter(t *testing.T) {
 	var peer Peer
-	peer.isRunning.Store(true)
+	peer.runningState.isRunning.Store(true)
 	peer.queuedOutboundPackets.Store(maxQueuedOutboundPackets)
 
 	done := make(chan bool, 1)
@@ -106,7 +106,7 @@ func TestStopStillWakesAParkedWriter(t *testing.T) {
 	}()
 	time.Sleep(20 * time.Millisecond)
 
-	peer.isRunning.Store(false)
+	peer.runningState.isRunning.Store(false)
 	peer.wakeOutboundWaiters()
 	select {
 	case ok := <-done:

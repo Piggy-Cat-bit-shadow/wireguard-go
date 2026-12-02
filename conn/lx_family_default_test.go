@@ -2,7 +2,7 @@
 
 /* SPDX-License-Identifier: MIT
  *
- * lx: SPEC 069 — the non-Windows predicate must stay bit-for-bit upstream:
+ * lx: SPEC 069 鈥?the non-Windows predicate must stay bit-for-bit upstream:
  * EINVAL and friends must NOT be treated as family-unavailable there.
  */
 
@@ -44,7 +44,7 @@ func TestOpenStillFailsOnEINVAL(t *testing.T) {
 		bind.Close()
 		t.Fatal("Open must fail on EINVAL on non-Windows platforms")
 	}
-	if bind.ipv4 != nil || bind.ipv6 != nil {
+	if len(bind.v4) != 0 || len(bind.v6) != 0 {
 		t.Fatal("failed Open must not leave sockets behind")
 	}
 }

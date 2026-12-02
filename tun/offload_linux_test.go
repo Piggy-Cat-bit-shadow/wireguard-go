@@ -11,11 +11,16 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// The GRO path writes a virtioNetHdr into the headroom of every buffer it returns to the TUN
-// file descriptor. An item removed from the coalescing table is never revisited by
-// applyTCPCoalesceAccounting, and a packet that is not a GRO candidate never becomes an item at
-// all, so both paths have to clear the headroom themselves - otherwise a stale or garbage header
-// reaches the kernel. The device tests cannot see this: the function only runs when a Linux TUN
+// The GRO path hands [groToWrite] iovecs to writev. Each iovec starts with its own
+// [virtioNetHdr] buffer at [iovVirtioNetHdrIdx]; the packet's headroom in the caller's
+// buffer is no longer written to the TUN fd. An item removed from the coalescing table is
+// never revisited by applyTCPCoalesceAccounting, and a packet that is not a GRO candidate
+// is not inserted into the table at all, so both paths must still end up with an all-zero
+// virtio header on their output iovec - otherwise a stale header reaches the kernel.
+//
+// Before the iovec representation the header lived in the packet buffer's headroom and had
+// to be cleared explicitly; these tests pin that the property survives the representation
+// change. The device tests cannot see this: the function only runs when a Linux TUN
 // negotiates GRO.
 
 const (
@@ -47,7 +52,7 @@ func tcp4GROPacket(source, destination netip.AddrPort, seq uint32, segmentSize i
 	copy(ipHeader[12:16], source4[:])
 	copy(ipHeader[16:20], destination4[:])
 	binary.BigEndian.PutUint16(ipHeader[10:], 0)
-	binary.BigEndian.PutUint16(ipHeader[10:], ^checksum(ipHeader[:groTestIPHeaderLen], 0))
+	binary.BigEndian.PutUint16(ipHeader[10:], ^Checksum(ipHeader[:groTestIPHeaderLen], 0))
 
 	tcpHeader := ipHeader[groTestIPHeaderLen:]
 	binary.BigEndian.PutUint16(tcpHeader[0:], source.Port())
@@ -61,8 +66,8 @@ func tcp4GROPacket(source, destination netip.AddrPort, seq uint32, segmentSize i
 	for i := 0; i < segmentSize; i++ {
 		tcpHeader[groTestTCPHeaderLen+i] = byte(i)
 	}
-	pseudoHeader := pseudoHeaderChecksumNoFold(unix.IPPROTO_TCP, ipHeader[12:16], ipHeader[16:20], uint16(groTestTCPHeaderLen+segmentSize))
-	binary.BigEndian.PutUint16(tcpHeader[16:], ^checksum(tcpHeader, pseudoHeader))
+	pseudoHeader := PseudoHeaderChecksum(unix.IPPROTO_TCP, ipHeader[12:16], ipHeader[16:20], uint16(groTestTCPHeaderLen+segmentSize))
+	binary.BigEndian.PutUint16(tcpHeader[16:], ^Checksum(tcpHeader, pseudoHeader))
 	return packet
 }
 
@@ -77,17 +82,32 @@ func poisonVirtioHeader(t *testing.T, packet []byte) {
 	}
 }
 
-func requireClearedVirtioHeader(t *testing.T, packet []byte) {
+func requireClearedVirtioHeader(t *testing.T, header []byte) {
 	t.Helper()
+	if len(header) < virtioNetHdrLen {
+		t.Fatalf("the output iovec carries %d bytes of virtio header, want at least %d", len(header), virtioNetHdrLen)
+	}
 	zero := make([]byte, virtioNetHdrLen)
-	if !bytes.Equal(packet[:virtioNetHdrLen], zero) {
-		t.Fatalf("the virtio header still carries %x after GRO, so the packet would be written to the TUN fd with a stale header", packet[:virtioNetHdrLen])
+	if !bytes.Equal(header[:virtioNetHdrLen], zero) {
+		t.Fatalf("the virtio header still carries %x after GRO, so the packet would be written to the TUN fd with a stale header", header[:virtioNetHdrLen])
 	}
 }
 
-// The item dropped from the table because its checksum is invalid is still written back: it was
-// appended to toWrite when it was inserted, and the delete happens on the next packet. Before the
-// clear, that write carried the header bytes the buffer happened to have.
+// findOutputIov returns the output iovec whose head packet is pkt.
+func findOutputIov(t *testing.T, wi *groToWrite, pkt []byte) [][]byte {
+	t.Helper()
+	for _, iov := range wi.iovs {
+		if len(iov) > iovHeadPacketIdx && &iov[iovHeadPacketIdx][0] == &pkt[0] {
+			return iov
+		}
+	}
+	t.Fatalf("the packet was not handed to writev (%d output iovecs)", len(wi.iovs))
+	return nil
+}
+
+// The item dropped from the table because its checksum is invalid is still written back: it
+// was appended to the iovecs when it was inserted, and the delete happens on the next packet.
+// Its output iovec must carry an empty virtio header whatever the input headroom holds.
 func TestHandleGROClearsTheVirtioHeaderOfADroppedItem(t *testing.T) {
 	first := tcp4GROPacket(groTestSource, groTestDestination, 1, groTestSegmentSize)
 	// A wrong transport checksum is what makes the item invalid when the next segment meets it.
@@ -104,32 +124,36 @@ func TestHandleGROClearsTheVirtioHeaderOfADroppedItem(t *testing.T) {
 	}
 
 	buffers := [][]byte{first, second, third}
-	toWrite := make([]int, 0, len(buffers))
-	err := handleGRO(buffers, virtioNetHdrLen, newTCPGROTable(), newUDPGROTable(), 0, &toWrite)
+	wi := newGROToWrite()
+	err := handleGRO(buffers, virtioNetHdrLen, newTCPGROTable(), newUDPGROTable(), 0, &wi)
 	if err != nil {
 		t.Fatalf("handleGRO failed: %s", err)
 	}
-	if len(toWrite) == 0 || toWrite[0] != 0 {
-		t.Fatalf("the dropped item must still be written back first, toWrite is %v", toWrite)
+	iov := findOutputIov(t, &wi, first[virtioNetHdrLen:])
+	if len(iov) != iovSinglePacketLen {
+		t.Fatalf("the dropped item must be written back as a single packet, iovec has %d entries", len(iov))
 	}
-	requireClearedVirtioHeader(t, first)
+	requireClearedVirtioHeader(t, iov[iovVirtioNetHdrIdx])
 }
 
-// A packet that is not a GRO candidate is a passthrough: it is appended to toWrite untouched
-// except for the header clear, which has to happen before it is written.
+// A packet that is not a GRO candidate is a passthrough: it is appended to the write iovecs
+// unchanged, and its virtio header must be empty before it is written.
 func TestHandleGROClearsTheVirtioHeaderOfAPassthroughPacket(t *testing.T) {
 	packet := tcp4GROPacket(groTestSource, groTestDestination, 1, groTestSegmentSize)
 	poisonVirtioHeader(t, packet)
 
 	buffers := [][]byte{packet}
-	toWrite := make([]int, 0, len(buffers))
+	wi := newGROToWrite()
 	// TCP GRO disabled makes the packet a passthrough, which is the groResultNoop path.
-	err := handleGRO(buffers, virtioNetHdrLen, newTCPGROTable(), newUDPGROTable(), tcpGRODisabled, &toWrite)
+	err := handleGRO(buffers, virtioNetHdrLen, newTCPGROTable(), newUDPGROTable(), tcpGRODisabled, &wi)
 	if err != nil {
 		t.Fatalf("handleGRO failed: %s", err)
 	}
-	if len(toWrite) != 1 || toWrite[0] != 0 {
-		t.Fatalf("the passthrough packet must be written back, toWrite is %v", toWrite)
+	if len(wi.iovs) != 1 {
+		t.Fatalf("the passthrough packet must produce one write iovec, got %d", len(wi.iovs))
 	}
-	requireClearedVirtioHeader(t, packet)
+	if len(wi.iovs[0]) != iovSinglePacketLen {
+		t.Fatalf("the passthrough packet must be written as a single packet, iovec has %d entries", len(wi.iovs[0]))
+	}
+	requireClearedVirtioHeader(t, wi.iovs[0][iovVirtioNetHdrIdx])
 }

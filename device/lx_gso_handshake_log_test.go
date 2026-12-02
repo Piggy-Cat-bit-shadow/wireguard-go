@@ -129,6 +129,16 @@ func newGSOHandshakePair(t *testing.T, sendErr error) *gsoHandshakePair {
 	if peerA == nil || peerB == nil {
 		t.Fatal("peer lookup failed")
 	}
+	// Upstream's CreateMessageInitiation/Response now refuse a stopped peer
+	// (errPeerStopped), so both devices have to be up for the send paths this
+	// test drives. Nothing is exchanged over the binds: the test calls the
+	// handshake methods directly.
+	if err := devA.Up(); err != nil {
+		t.Fatalf("Up A: %v", err)
+	}
+	if err := devB.Up(); err != nil {
+		t.Fatalf("Up B: %v", err)
+	}
 	return &gsoHandshakePair{devA: devA, devB: devB, peerA: peerA, peerB: peerB, log: log}
 }
 
@@ -169,7 +179,7 @@ func TestLXHandshakeGSORetryLog(t *testing.T) {
 			failure: "Failed to send handshake response",
 			send: func(t *testing.T, p *gsoHandshakePair) error {
 				p.consumeInitiationFromB(t)
-				return p.peerA.SendHandshakeResponse()
+				return p.peerA.SendHandshakeResponse(false)
 			},
 		},
 	}

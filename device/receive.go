@@ -11,8 +11,8 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync"
-	"time"
 
 	"github.com/sagernet/wireguard-go/conn"
 	"golang.org/x/crypto/chacha20poly1305"
@@ -20,47 +20,25 @@ import (
 	"golang.org/x/net/ipv6"
 )
 
-// lx02CompactThreshold is how much of a slot a packet may use before copying is worth it.
-//
-// A copy costs about 15 ns for 1400 bytes (round-08 audit), so the trade is only worth making when the
-// slot being released is much larger than the packet.
-const lx02CompactThreshold = MaxMessageSize / 8
-
-// lx02CompactEligible reports whether a received packet should be copied into a right-sized buffer.
-//
-// NOT WIRED YET: the copy it describes was reverted after the Linux end-to-end run failed. The predicate and
-// its tests stay so the next attempt starts from the same gating decision, but nothing calls it.
-//
-// MaxMessageSize is per target: 65,535 on the default and Android builds, 2,016 on Windows and 1,700 on
-// iOS. B lane's condition is that the compact path only applies where the slot is big enough to waste; on
-// the tight targets the copy would cost more than it saves, so they keep the slot-in-place path exactly.
-func lx02CompactEligible(size int) bool {
-	if MaxMessageSize <= 2048 {
-		return false
-	}
-	return size > 0 && size <= lx02CompactThreshold
-}
-
 type QueueHandshakeElement struct {
-	msgType  uint32
-	packet   []byte
-	endpoint conn.Endpoint
-	buffer   *[MaxMessageSize]byte
+	msgType uint32
+	// lx: AmneziaWG — isRetry is the handshake retry signal recovered by the
+	// classifier. It cannot be read off the raw type word: with AWG magic
+	// headers the top bit is part of the magic, not a retry flag.
+	isRetry    bool
+	packet     []byte
+	packetMeta conn.ReceivedPacket
+	buffer     *packetBuf
 }
 
 type QueueInboundElement struct {
-	// buffer is the payload storage for this element. It is a slice so a compact (right-sized)
-	// allocation can be handed to the same field; slot is the pool slot it came from, kept as the
-	// original pointer because returning storage to the message pool needs the pointer, not a slice.
-	// slot is nil for an element whose storage did not come from that pool.
-	buffer   []byte
-	slot     *[MaxMessageSize]byte
-	packet   []byte
-	counter  uint64
-	keypair  *Keypair
-	endpoint conn.Endpoint
+	buffer     *packetBuf
+	packet     []byte
+	packetMeta conn.ReceivedPacket
+	counter    uint64
+	keypair    *Keypair
 	// lx: AmneziaWG — the transport padding (s4) this datagram arrived with;
-	// packet is buffer[padding:...], the padding is left in place.
+	// packet points behind it, the padding is left in place in the buffer.
 	padding uint32
 }
 
@@ -80,10 +58,10 @@ type QueueInboundElementsContainer struct {
 // It also reduces the possible collateral damage from use-after-free bugs.
 func (elem *QueueInboundElement) clearPointers() {
 	elem.buffer = nil
-	elem.slot = nil
 	elem.packet = nil
+	elem.packetMeta = conn.ReceivedPacket{}
 	elem.keypair = nil
-	elem.endpoint = nil
+	elem.padding = 0
 }
 
 /* Called when a new authenticated message has been received
@@ -101,16 +79,11 @@ func (peer *Peer) keepKeyFreshReceiving() {
 	}
 }
 
-/* Receives incoming datagrams for the device
- *
- * Every time the bind is updated a new routine is started for
- * IPv4 and IPv6 (separately)
- */
-func (device *Device) RoutineReceiveIncoming(
-	maxBatchSize int,
-	recv conn.ReceiveFunc,
-) {
-	recvName := recv.PrettyName()
+// RoutineReceiveIncoming receives incoming datagrams from one of the bind's
+// receive queues. A new routine is started for each queue every time the bind
+// is updated.
+// recvName identifies the queue in logs; see [conn.NamesOf].
+func (device *Device) RoutineReceiveIncoming(recvName string, maxBatchSize int, recv conn.ReceiveFunc) {
 	defer func() {
 		device.log.Verbosef("Routine: receive incoming %s - stopped", recvName)
 		device.queue.decryption.wg.Done()
@@ -123,34 +96,34 @@ func (device *Device) RoutineReceiveIncoming(
 	// receive datagrams until conn is closed
 
 	var (
-		bufsArrs    = make([]*[MaxMessageSize]byte, maxBatchSize)
-		bufs        = make([][]byte, maxBatchSize)
+		packets = make([]conn.ReceivedPacket, maxBatchSize)
+		buf     = device.getPacketBuf()
+		// bufDirty tracks whether the current buf has been pushed downstream to
+		// crypto and per-peer/handshake functions, or can be re-used across the
+		// next read cycle
+		bufDirty    bool
 		err         error
-		sizes       = make([]int, maxBatchSize)
 		count       int
-		endpoints   = make([]conn.Endpoint, maxBatchSize)
-		deathSpiral int
 		elemsByPeer = make(map[*Peer]*QueueInboundElementsContainer, maxBatchSize)
 		// lx: keystream bytes 0..8 of the header cipher — enough to unmask the
 		// type word and the receiver index (SPEC 081) before classification.
 		headerHashBuf [8]byte
 	)
 
-	for i := range bufsArrs {
-		bufsArrs[i] = device.GetMessageBuffer()
-		bufs[i] = bufsArrs[i][:]
-	}
-
 	defer func() {
-		for i := 0; i < maxBatchSize; i++ {
-			if bufsArrs[i] != nil {
-				device.PutMessageBuffer(bufsArrs[i])
-			}
-		}
+		buf.decRef()
 	}()
 
+	copyHandshake := device.hasDistinctSmallPacketBufPool()
+	copyTransport := copyHandshake && (runtime.GOOS == "darwin" || runtime.GOOS == "ios")
+
 	for {
-		count, err = recv(bufs, sizes, endpoints)
+		if bufDirty {
+			buf.decRef()
+			buf = device.getPacketBuf()
+			bufDirty = false
+		}
+		count, err = recv(buf.slab, packets)
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return
@@ -160,26 +133,18 @@ func (device *Device) RoutineReceiveIncoming(
 				device.scheduleBindUpdate()
 				return
 			}
-			if neterr, ok := err.(net.Error); ok && !neterr.Temporary() {
-				return
-			}
-			if deathSpiral < 10 {
-				deathSpiral++
-				time.Sleep(time.Second / 3)
-				continue
-			}
-			return
+			continue // Pacing is the Bind's responsibility; see [conn.ReceiveFunc].
 		}
-		deathSpiral = 0
 
 		// handle each packet in the batch
-		for i, size := range sizes[:count] {
-			if size < MinMessageSize {
+		for _, meta := range packets[:count] {
+			if meta.Size < MinMessageSize {
 				continue
 			}
 
 			// check size of packet
-			packet := bufsArrs[i][:size]
+
+			packet := meta.Bytes(buf.slab)
 
 			// lx: AmneziaWG 3.x header protection — the keystream for this
 			// datagram is salted with its first 12 bytes (the S1–S4 padding);
@@ -203,12 +168,13 @@ func (device *Device) RoutineReceiveIncoming(
 			// handshake kind claim a data datagram by its (random) type word.
 			var msgSize int
 			var msgType, padding uint32
+			var isRetry bool
 			entry, transportPadding, byIndex := device.classifyTransportByIndex(packet, headerHash)
 			if byIndex {
 				msgSize, msgType, padding = MessageTransportSize, MessageTransportType, transportPadding
 			} else {
 				// get message padding and type based on information from S1-S4 and H1-H4
-				msgSize, msgType, padding = device.DeterminePacketTypeAndPadding(packet, headerHash[:4])
+				msgSize, msgType, padding, isRetry = device.DeterminePacketTypeAndPadding(packet, headerHash[:4])
 			}
 			if msgType == MessageUnknownType {
 				device.log.Verbosef("Received message with unknown type")
@@ -266,15 +232,22 @@ func (device *Device) RoutineReceiveIncoming(
 				// create work element
 				peer := value.peer
 				elem := device.GetInboundElement()
-				// LX02 step 2 (the compact copy) is REVERTED: on Linux, where MaxMessageSize is 65535 and the
-				// branch is actually taken, the AmneziaWG end-to-end test times out waiting for the packet.
-				// The Windows suite could not show this because the branch is never taken there. The
-				// representation below (buffer + slot) is step 1 and is behaviour-neutral.
-				elem.packet = packet
-				elem.slot = bufsArrs[i]
-				elem.buffer = bufsArrs[i][:]
+				if copyTransport && len(packet) <= smallPacketBufSize {
+					elem.buffer = device.getSmallPacketBuf()
+					elem.packet = elem.buffer.slab[:copy(elem.buffer.slab, packet)]
+					elem.packetMeta = conn.ReceivedPacket{Size: len(packet), Endpoint: meta.Endpoint}
+				} else {
+					bufDirty = true
+					buf.incRef()
+					elem.buffer = buf
+					elem.packet = packet
+					elem.packetMeta = conn.ReceivedPacket{
+						Offset:   meta.Offset + int(padding),
+						Size:     len(packet),
+						Endpoint: meta.Endpoint,
+					}
+				}
 				elem.keypair = keypair
-				elem.endpoint = endpoints[i]
 				elem.counter = 0
 				elem.padding = padding
 
@@ -284,26 +257,24 @@ func (device *Device) RoutineReceiveIncoming(
 					elemsByPeer[peer] = elemsForPeer
 				}
 				elemsForPeer.elems = append(elemsForPeer.elems, elem)
-				bufsArrs[i] = device.GetMessageBuffer()
-				bufs[i] = bufsArrs[i][:]
 				continue
 
 			// otherwise it is a fixed size & handshake related packet
 
 			case MessageInitiationType:
-				if len(packet) != MessageInitiationSize {
+				if len(packet) != MessageInitiationSize && len(packet) != MessageHybridInitiationSize {
 					continue
 				}
 				if cip != nil {
-					cip.XORKeyStream(packet[8:MessageInitiationSize], packet[8:MessageInitiationSize])
+					cip.XORKeyStream(packet[8:], packet[8:])
 				}
 
 			case MessageResponseType:
-				if len(packet) != MessageResponseSize {
+				if len(packet) != MessageResponseSize && len(packet) != MessageHybridResponseSize {
 					continue
 				}
 				if cip != nil {
-					cip.XORKeyStream(packet[8:MessageResponseSize], packet[8:MessageResponseSize])
+					cip.XORKeyStream(packet[8:], packet[8:])
 				}
 
 			case MessageCookieReplyType:
@@ -311,7 +282,7 @@ func (device *Device) RoutineReceiveIncoming(
 					continue
 				}
 				if cip != nil {
-					cip.XORKeyStream(packet[8:MessageCookieReplySize], packet[8:MessageCookieReplySize])
+					cip.XORKeyStream(packet[8:], packet[8:])
 				}
 
 			default:
@@ -319,30 +290,31 @@ func (device *Device) RoutineReceiveIncoming(
 				continue
 			}
 
+			handshakeElem := QueueHandshakeElement{
+				msgType:    msgType,
+				isRetry:    isRetry,
+				buffer:     buf,
+				packet:     packet,
+				packetMeta: meta,
+			}
+			if copyHandshake {
+				handshakeElem.buffer = device.getSmallPacketBuf()
+				handshakeElem.packet = handshakeElem.buffer.slab[:copy(handshakeElem.buffer.slab, packet)]
+				handshakeElem.packetMeta = conn.ReceivedPacket{Size: len(packet), Endpoint: meta.Endpoint}
+			} else {
+				buf.incRef()
+			}
 			select {
-			case device.queue.handshake.c <- QueueHandshakeElement{
-				msgType:  msgType,
-				buffer:   bufsArrs[i],
-				packet:   packet,
-				endpoint: endpoints[i],
-			}:
-				bufsArrs[i] = device.GetMessageBuffer()
-				bufs[i] = bufsArrs[i][:]
+			case device.queue.handshake.c <- handshakeElem:
+				if !copyHandshake {
+					bufDirty = true
+				}
 			default:
+				handshakeElem.buffer.decRef()
 			}
 		}
 		for peer, elemsContainer := range elemsByPeer {
-			if peer.isRunning.Load() {
-				elemsContainer.filling.Add(1)
-				peer.queue.inbound.c <- elemsContainer
-				device.queue.decryption.c <- elemsContainer
-			} else {
-				for _, elem := range elemsContainer.elems {
-					device.PutMessageBuffer(elem.slot)
-					device.PutInboundElement(elem)
-				}
-				device.PutInboundElementsContainer(elemsContainer)
-			}
+			peer.queueInboundIfRunning(elemsContainer)
 			delete(elemsByPeer, peer)
 		}
 	}
@@ -389,6 +361,7 @@ func (device *Device) RoutineHandshake(id int) {
 	device.log.Verbosef("Routine: handshake worker %d - started", id)
 
 	for elem := range device.queue.handshake.c {
+
 		// handle cookie fields and ratelimiting
 
 		switch elem.msgType {
@@ -414,15 +387,10 @@ func (device *Device) RoutineHandshake(id int) {
 
 			// consume reply
 
-			if peer := entry.peer; peer.isRunning.Load() {
-				device.log.Verbosef(
-					"Receiving cookie response from %s",
-					elem.endpoint.DstToString(),
-				)
+			if peer := entry.peer; peer.runningState.isRunning.Load() {
+				device.log.Verbosef("Receiving cookie response from %s", elem.packetMeta.Endpoint.DstToString())
 				if !peer.cookieGenerator.ConsumeReply(&reply) {
-					device.log.Verbosef(
-						"Could not decrypt invalid cookie response",
-					)
+					device.log.Verbosef("Could not decrypt invalid cookie response")
 				}
 			}
 
@@ -446,14 +414,14 @@ func (device *Device) RoutineHandshake(id int) {
 
 				// verify MAC2 field
 
-				if !device.cookieChecker.CheckMAC2(elem.packet, elem.endpoint.DstToBytes()) {
+				if !device.cookieChecker.CheckMAC2(elem.packet, elem.packetMeta.Endpoint.DstToBytes()) {
 					device.SendHandshakeCookie(&elem)
 					goto skip
 				}
 
 				// check ratelimiter
 
-				if !device.rate.limiter.Allow(elem.endpoint.DstIP()) {
+				if !device.rate.limiter.Allow(elem.packetMeta.Endpoint.DstIP()) {
 					goto skip
 				}
 			}
@@ -467,7 +435,9 @@ func (device *Device) RoutineHandshake(id int) {
 
 		switch elem.msgType {
 		case MessageInitiationType:
+
 			// unmarshal
+
 			var msg MessageInitiation
 			err := msg.unmarshal(elem.packet)
 			if err != nil {
@@ -475,12 +445,16 @@ func (device *Device) RoutineHandshake(id int) {
 				goto skip
 			}
 
-			// have to reassign msgType for ranged msgType to work
+			// lx: AmneziaWG — the classifier resolved the magic header to the
+			// canonical kind; restore it and the retry signal it recovered.
 			msg.Type = elem.msgType
+			msg.IsRetry = elem.isRetry
 
-			peer := device.ConsumeMessageInitiation(&msg, elem.endpoint)
+			// consume initiation
+
+			peer := device.ConsumeMessageInitiation(&msg, elem.packetMeta.Endpoint)
 			if peer == nil {
-				device.log.Verbosef("Received invalid initiation message from %s", elem.endpoint.DstToString())
+				device.log.Verbosef("Received invalid initiation message from %s", elem.packetMeta.Endpoint.DstToString())
 				goto skip
 			}
 
@@ -490,12 +464,21 @@ func (device *Device) RoutineHandshake(id int) {
 			peer.timersAnyAuthenticatedPacketReceived()
 
 			// update endpoint
-			peer.SetEndpointFromPacket(elem.endpoint)
+			peer.SetEndpointFromPacket(elem.packetMeta.Endpoint)
 
-			device.log.Verbosef("%v - Received handshake initiation", peer)
+			handshakeType := ""
+			if msg.HasKEM {
+				if msg.IsRetry {
+					handshakeType = " (hybrid, retry)"
+				} else {
+					handshakeType = " (hybrid)"
+				}
+			}
+			device.log.Verbosef("%v - Received handshake initiation%s", peer, handshakeType)
+
 			peer.rxBytes.Add(uint64(len(elem.packet)))
 
-			peer.SendHandshakeResponse()
+			peer.SendHandshakeResponse(msg.IsRetry)
 
 		case MessageResponseType:
 
@@ -508,21 +491,34 @@ func (device *Device) RoutineHandshake(id int) {
 				goto skip
 			}
 
-			// have to reassign msgType for ranged msgType to work
+			// lx: AmneziaWG — see the initiation case.
 			msg.Type = elem.msgType
+			msg.IsRetry = elem.isRetry
 
 			// consume response
 
-			peer := device.ConsumeMessageResponse(&msg)
+			peer, duplicate := device.ConsumeMessageResponse(&msg)
 			if peer == nil {
-				device.log.Verbosef("Received invalid response message from %s", elem.endpoint.DstToString())
+				// TODO(illotum): is there value in a counter here?
+				if !duplicate {
+					device.log.Verbosef("Received invalid response message from %s", elem.packetMeta.Endpoint.DstToString())
+				}
 				goto skip
 			}
 
 			// update endpoint
-			peer.SetEndpointFromPacket(elem.endpoint)
+			peer.SetEndpointFromPacket(elem.packetMeta.Endpoint)
 
-			device.log.Verbosef("%v - Received handshake response", peer)
+			handshakeType := ""
+			if msg.HasKEM {
+				if msg.IsRetry {
+					handshakeType = " (hybrid, retry)"
+				} else {
+					handshakeType = " (hybrid)"
+				}
+			}
+			device.log.Verbosef("%v - Received handshake response%s", peer, handshakeType)
+
 			peer.rxBytes.Add(uint64(len(elem.packet)))
 
 			// update timers
@@ -538,13 +534,18 @@ func (device *Device) RoutineHandshake(id int) {
 				goto skip
 			}
 
+			if msg.HasKEM {
+				device.config.metrics.HandshakeHybridInitiatorCompleted.Add(1)
+			} else {
+				device.config.metrics.HandshakeInitiatorCompleted.Add(1)
+			}
 			peer.timersSessionDerived()
 			peer.timersHandshakeComplete()
 			peer.SendPriorityMessage()
 			peer.SendKeepalive()
 		}
 	skip:
-		device.PutMessageBuffer(elem.buffer)
+		elem.buffer.decRef()
 	}
 }
 
@@ -552,16 +553,13 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 	device := peer.device
 	defer func() {
 		device.log.Verbosef("%v - Routine: sequential receiver - stopped", peer)
-		peer.stopping.Done()
+		peer.runningState.queueReaders.Done()
 	}()
 	device.log.Verbosef("%v - Routine: sequential receiver - started", peer)
 
 	bufs := make([][]byte, 0, maxBatchSize)
 
-	for elemsContainer := range peer.queue.inbound.c {
-		if elemsContainer == nil {
-			return
-		}
+	for elemsContainer := range peer.queue.inbound {
 		peer.processInboundContainer(elemsContainer, bufs[:0])
 	}
 }
@@ -602,17 +600,23 @@ func (peer *Peer) processInboundContainer(elemsContainer *QueueInboundElementsCo
 		}
 
 		if !elem.keypair.replayFilter.ValidateCounter(elem.counter, RejectAfterMessages) {
+			device.config.metrics.MessageTransportRXDroppedReplay.Add(1)
 			continue
 		}
 
 		validTailPacket = i
 		if peer.ReceivedWithKeypair(elem.keypair) {
-			peer.SetEndpointFromPacket(elem.endpoint)
+			if elem.keypair.isHybrid {
+				peer.device.config.metrics.HandshakeHybridResponderCompleted.Add(1)
+			} else {
+				peer.device.config.metrics.HandshakeResponderCompleted.Add(1)
+			}
+			peer.SetEndpointFromPacket(elem.packetMeta.Endpoint)
 			peer.timersHandshakeComplete()
 			peer.SendPriorityMessage()
-			peer.SendStagedPackets()
+			peer.SendStagedPackets(0)
 		}
-		if ep, ok := elem.endpoint.(conn.PeerAwareEndpoint); ok {
+		if ep, ok := elem.packetMeta.Endpoint.(conn.PeerAwareEndpoint); ok {
 			ep.FromPeer(peer.handshake.remoteStatic)
 		}
 		rxBytesLen += uint64(len(elem.packet) + MinMessageSize)
@@ -671,14 +675,13 @@ func (peer *Peer) processInboundContainer(elemsContainer *QueueInboundElementsCo
 			continue
 		}
 
-		// the plaintext sits behind the (untouched) padding and the header
-		start := int(elem.padding)
-		scratch = append(scratch, elem.buffer[start:start+MessageTransportOffsetContent+len(elem.packet)])
+		elem.packetMeta.Size = MessageTransportOffsetContent + len(elem.packet)
+		scratch = append(scratch, elem.packetMeta.Bytes(elem.buffer.slab))
 	}
 
 	peer.rxBytes.Add(rxBytesLen)
 	if validTailPacket >= 0 {
-		peer.SetEndpointFromPacket(elems[validTailPacket].endpoint)
+		peer.SetEndpointFromPacket(elems[validTailPacket].packetMeta.Endpoint)
 		peer.keepKeyFreshReceiving()
 		peer.timersAnyAuthenticatedPacketTraversal()
 		peer.timersAnyAuthenticatedPacketReceived()
@@ -687,13 +690,12 @@ func (peer *Peer) processInboundContainer(elemsContainer *QueueInboundElementsCo
 		peer.timersDataReceived()
 	}
 	if len(scratch) > 0 {
-		_, err := device.tun.device.Write(scratch, MessageTransportOffsetContent)
+		_, err := peer.writeTUN(scratch, MessageTransportOffsetContent)
 		if err != nil && !device.isClosed() {
 			device.log.Errorf("Failed to write packets to TUN device: %v", err)
 		}
 	}
 	for _, elem := range elems {
-		device.PutMessageBuffer(elem.slot)
 		device.PutInboundElement(elem)
 	}
 }
@@ -743,37 +745,64 @@ func (device *Device) classifyTransportByIndex(packet []byte, headerHash []byte)
 // matched against the kind's magic range (H1–H4). Fixed-size messages must
 // match their size exactly, or — with random_trailers — exceed it (the trailer
 // is discarded by the caller). Returns the message size (without
-// padding/trailer), its canonical type and the padding length;
+// padding/trailer), its canonical type, the padding length and whether the
+// type word carried the handshake retry bit;
 // MessageUnknownType when nothing matched. Runs after classifyTransportByIndex
 // missed (SPEC 081).
-func (device *Device) DeterminePacketTypeAndPadding(packet []byte, typeHash []byte) (int, uint32, uint32) {
+func (device *Device) DeterminePacketTypeAndPadding(packet []byte, typeHash []byte) (int, uint32, uint32, bool) {
 	var headerBytes [4]byte
 	var padding uint32
 	var header UintRange
-	var expectedSize int
+	var expectedSize, hybridSize int
 
 	size := len(packet)
 	randomTrailers := device.randomTrailers.Load()
 
+	// matchType reads the type word at the kind's padding offset, unmasks it and
+	// reports whether the kind's magic range claims it. The handshake retry bit
+	// (upstream's tailscale extension) is only stripped when the raw value does
+	// not already match: an AWG magic range may itself contain values with the
+	// top bit set, and those must not be reinterpreted as retries.
+	matchType := func(padding uint32, header UintRange) (bool, bool) {
+		applyHash(headerBytes[:], packet[padding:padding+4], typeHash)
+		raw := binary.LittleEndian.Uint32(headerBytes[:])
+		if header.Contains(raw) {
+			return true, false
+		}
+		if raw&handshakeRetryMask != 0 && header.Contains(raw&^handshakeRetryMask) {
+			return true, true
+		}
+		return false, false
+	}
+
 	padding = device.paddings.init.Load()
 	header = device.headers.init.Load()
 	expectedSize = int(padding) + MessageInitiationSize
+	hybridSize = int(padding) + MessageHybridInitiationSize
 
-	if size == expectedSize || randomTrailers && size > expectedSize {
-		applyHash(headerBytes[:], packet[padding:padding+4], typeHash)
-		if header.Contains(binary.LittleEndian.Uint32(headerBytes[:])) {
-			return MessageInitiationSize, MessageInitiationType, padding
+	if size == expectedSize || size == hybridSize || randomTrailers && size > expectedSize {
+		if matched, retry := matchType(padding, header); matched {
+			// A hybrid initiation is larger than a classical one plus the
+			// largest trailer a path has been observed to carry, so a size at or
+			// beyond the hybrid size can only be a hybrid message.
+			if size >= hybridSize {
+				return MessageHybridInitiationSize, MessageInitiationType, padding, retry
+			}
+			return MessageInitiationSize, MessageInitiationType, padding, retry
 		}
 	}
 
 	padding = device.paddings.response.Load()
 	header = device.headers.response.Load()
 	expectedSize = int(padding) + MessageResponseSize
+	hybridSize = int(padding) + MessageHybridResponseSize
 
-	if size == expectedSize || randomTrailers && size > expectedSize {
-		applyHash(headerBytes[:], packet[padding:padding+4], typeHash)
-		if header.Contains(binary.LittleEndian.Uint32(headerBytes[:])) {
-			return MessageResponseSize, MessageResponseType, padding
+	if size == expectedSize || size == hybridSize || randomTrailers && size > expectedSize {
+		if matched, retry := matchType(padding, header); matched {
+			if size >= hybridSize {
+				return MessageHybridResponseSize, MessageResponseType, padding, retry
+			}
+			return MessageResponseSize, MessageResponseType, padding, retry
 		}
 	}
 
@@ -782,9 +811,8 @@ func (device *Device) DeterminePacketTypeAndPadding(packet []byte, typeHash []by
 	expectedSize = int(padding) + MessageCookieReplySize
 
 	if size == expectedSize || randomTrailers && size > expectedSize {
-		applyHash(headerBytes[:], packet[padding:padding+4], typeHash)
-		if header.Contains(binary.LittleEndian.Uint32(headerBytes[:])) {
-			return MessageCookieReplySize, MessageCookieReplyType, padding
+		if matched, retry := matchType(padding, header); matched {
+			return MessageCookieReplySize, MessageCookieReplyType, padding, retry
 		}
 	}
 
@@ -793,13 +821,12 @@ func (device *Device) DeterminePacketTypeAndPadding(packet []byte, typeHash []by
 	expectedSize = int(padding) + MessageTransportSize
 
 	if size >= expectedSize {
-		applyHash(headerBytes[:], packet[padding:padding+4], typeHash)
-		if header.Contains(binary.LittleEndian.Uint32(headerBytes[:])) {
-			return MessageTransportSize, MessageTransportType, padding
+		if matched, _ := matchType(padding, header); matched {
+			return MessageTransportSize, MessageTransportType, padding, false
 		}
 	}
 
-	return 0, MessageUnknownType, 0
+	return 0, MessageUnknownType, 0, false
 }
 
 // lx:end awg3

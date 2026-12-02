@@ -2,15 +2,17 @@ package conn
 
 // Round-08 audit, LX04 (donor Leadaxe/wireguard-go-awg2-lx @ e587a0f, SPEC 160).
 //
-// putMessages used to clear every IdealBatchSize entry on every send and receive syscall, no matter
-// how many packets the syscall actually touched: 1,740-1,795 ns for a single packet, against 24-27 ns
-// when the loop stops at the first untouched entry. Measured on the real loopback send path, that is
-// 8,121 -> 6,317 ns/packet (-22.2%), while a chacha20poly1305 seal of a 1440-byte datagram costs only
-// 683-760 ns - the unconditional clear was worth about 2.5 AEAD seals per packet.
+// The original fix stopped putMessages at the first batch entry the syscall had not written,
+// instead of clearing every IdealBatchSize entry on every send and receive syscall (1,740-1,795 ns
+// vs 24-27 ns for a single packet: 8,121 -> 6,317 ns/packet, -22.2% on the real loopback send
+// path, while a chacha20poly1305 seal of a 1440-byte datagram costs 683-760 ns).
 //
-// The tests below assert the contract rather than the timing, so they stay meaningful on a loaded
-// machine: the cleanup must stop at the first entry the syscall did not write, and it must not stop
-// early when a coalesced message carries several segments (the shape of upstream issue #81).
+// Upstream's messagePool carries the same contract structurally: the caller passes usedMsgs and the
+// cleanup touches exactly those entries. These tests pin the contract that made the optimisation
+// safe - untouched entries must not be reset, and a coalesced entry (several buffers, partial
+// write) must have all of its segments cleared when it is reset - against the representation the
+// merge left in place. They assert the contract, not the timing, so they stay meaningful on a
+// loaded machine.
 
 import (
 	"net"
@@ -21,67 +23,69 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// newTestBind returns a StdNetBind whose message pool is warm, plus the observed clear count.
-func newTestBind(t *testing.T) (*StdNetBind, *int) {
+// newTestBind returns a StdNetBind whose message pool is warm.
+func newTestBind(t *testing.T) *StdNetBind {
 	t.Helper()
-	bind := NewStdNetBind(nil).(*StdNetBind)
-	cleared := -1
-	testHookClearedMessages = func(n int) { cleared = n }
-	t.Cleanup(func() { testHookClearedMessages = nil })
-	return bind, &cleared
+	return NewStdNetBind(nil).(*StdNetBind)
 }
 
-func TestPutMessagesStopsAtTheFirstUntouchedEntry(t *testing.T) {
-	bind, cleared := newTestBind(t)
+func TestPutMessagesResetsOnlyUsedEntries(t *testing.T) {
+	bind := newTestBind(t)
 
-	msgs := bind.getMessages()
+	msgs := bind.messagePool.getMessages()
 	set := *msgs
-	// One real packet, exactly as a send syscall leaves it.
+	// Two sent packets, then an entry the syscall never touched.
 	set[0].Buffers[0] = make([]byte, 1400)
 	set[0].Addr = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 51820}
+	set[1].Buffers[0] = make([]byte, 1400)
+	set[1].Addr = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 51820}
+	set[2].Buffers[0] = make([]byte, 1400)
 
-	bind.putMessages(msgs)
+	bind.messagePool.putMessages(msgs, 2)
 
-	require.Equal(t, 1, *cleared,
-		"a single sent packet must clear one entry; clearing all %d is the waste this fix removes",
-		IdealBatchSize)
+	require.Nil(t, set[0].Buffers[0], "a sent entry must be cleared")
+	require.Nil(t, set[1].Buffers[0], "a sent entry must be cleared")
+	require.NotNil(t, set[2].Buffers[0],
+		"an entry beyond usedMsgs was not written by the syscall and must not be reset")
+
+	// Hand the batch back so the pool test does not leak a dirty slice.
+	bind.messagePool.putMessages(msgs, 0)
 }
 
-func TestPutMessagesClearsEveryFilledEntry(t *testing.T) {
-	bind, cleared := newTestBind(t)
+func TestPutMessagesClearsEveryFilledEntryOfABatch(t *testing.T) {
+	bind := newTestBind(t)
 
-	msgs := bind.getMessages()
+	msgs := bind.messagePool.getMessages()
 	set := *msgs
 	for i := range set {
 		set[i].Buffers[0] = make([]byte, 1400)
 	}
 
-	bind.putMessages(msgs)
+	bind.messagePool.putMessages(msgs, len(set))
 
-	require.Equal(t, IdealBatchSize, *cleared,
-		"a full batch must clear every entry: the early stop is bound to untouched entries only")
+	for i := range set {
+		require.Nil(t, set[i].Buffers[0], "a full batch must clear every entry")
+	}
 }
 
-func TestPutMessagesKeepsACoalescedMessageDirty(t *testing.T) {
-	bind, cleared := newTestBind(t)
+func TestPutMessagesKeepsACoalescedMessageClean(t *testing.T) {
+	bind := newTestBind(t)
 
-	msgs := bind.getMessages()
+	msgs := bind.messagePool.getMessages()
 	set := *msgs
 	// A coalesced GSO message: several segments in one entry, then a partial write that leaves the
-	// tail behind. Only the first buffer is non-nil, which is exactly why the untouched test is the
-	// donor's full rule and not `Buffers[0] == nil`.
+	// tail behind. Resetting only Buffers[0] would keep the tail segments alive and hand a message
+	// with a stale buffer list back to the sender.
 	set[0].Buffers = make(net.Buffers, 3)
 	set[0].Buffers[0] = make([]byte, 1400)
+	set[0].Buffers[1] = make([]byte, 1400)
+	set[0].Buffers[2] = make([]byte, 1400)
 	set[0].OOB = append(set[0].OOB, 0x00)
 
-	bind.putMessages(msgs)
+	bind.messagePool.putMessages(msgs, 1)
 
-	require.Equal(t, 1, *cleared,
-		"an entry with a non-nil segment or OOB data must be cleared, not mistaken for untouched")
-
-	pooled := *bind.getMessages()
-	require.Len(t, pooled[0].Buffers, 1, "the coalesced entry must be handed back with one buffer")
-	require.Nil(t, pooled[0].Buffers[0], "and that buffer must be cleared")
-	require.Zero(t, len(pooled[0].OOB), "and the OOB slice must be truncated")
+	require.Len(t, set[0].Buffers, 1, "the coalesced entry must be handed back with one buffer")
+	require.Nil(t, set[0].Buffers[0], "and that buffer must be cleared")
+	require.Zero(t, len(set[0].OOB), "and the OOB slice must be truncated")
 	_ = ipv6.Message{}
 }

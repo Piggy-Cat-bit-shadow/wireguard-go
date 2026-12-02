@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
  *
- * lx: SPEC 069 — Open must survive a per-family bind failure by keeping the
+ * lx: SPEC 069 鈥?Open must survive a per-family bind failure by keeping the
  * sibling family's socket. The injected error is EAFNOSUPPORT because that
  * value is family-unavailable on every platform; the Windows-only values
  * (WSAEINVAL, WSAEADDRNOTAVAIL) are covered by lx_family_windows_test.go.
@@ -42,15 +42,14 @@ func TestOpenKeepsV4WhenV6FamilyUnavailable(t *testing.T) {
 	if len(fns) == 0 {
 		t.Fatal("Open returned no receive funcs")
 	}
-	if bind.ipv4 == nil {
+	if len(bind.v4) == 0 {
 		t.Fatal("v4 socket missing after v6 degradation")
 	}
-	if bind.ipv6 != nil {
+	if len(bind.v6) != 0 {
 		t.Fatal("v6 socket unexpectedly open")
 	}
 
-	// The failed family stays explicitly unavailable on the send path —
-	// this is the exact client-visible symptom the degradation replaces.
+	// The failed family stays explicitly unavailable on the send path 鈥?	// this is the exact client-visible symptom the degradation replaces.
 	err = bind.Send([][]byte{make([]byte, 32)}, &StdNetEndpoint{AddrPort: netip.MustParseAddrPort("[2001:db8::1]:2000")}, 0)
 	if !errors.Is(err, syscall.EAFNOSUPPORT) {
 		t.Fatalf("v6 send: want EAFNOSUPPORT, got %v", err)
@@ -97,10 +96,10 @@ func TestOpenKeepsV6WhenV4FamilyUnavailable(t *testing.T) {
 	if len(fns) == 0 {
 		t.Fatal("Open returned no receive funcs")
 	}
-	if bind.ipv6 == nil {
+	if len(bind.v6) == 0 {
 		t.Fatal("v6 socket missing after v4 degradation")
 	}
-	if bind.ipv4 != nil {
+	if len(bind.v4) != 0 {
 		t.Fatal("v4 socket unexpectedly open")
 	}
 }
