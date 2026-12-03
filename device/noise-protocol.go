@@ -59,11 +59,15 @@ const (
 )
 
 const (
-	MessageUnknownType     uint32 = 0
-	MessageInitiationType  uint32 = 1
-	MessageResponseType    uint32 = 2
-	MessageCookieReplyType uint32 = 3
-	MessageTransportType   uint32 = 4
+	// Untyped on purpose: the type byte is compared against a raw packet's first bus byte
+	// (tailscale's magicsock does [0] == MessageInitiationType) as well as against uint32 header
+	// types, so a typed constant breaks one of the two callers. Upstream declares them untyped for
+	// exactly that reason.
+	MessageUnknownType     = 0
+	MessageInitiationType  = 1
+	MessageResponseType    = 2
+	MessageCookieReplyType = 3
+	MessageTransportType   = 4
 )
 
 const (
