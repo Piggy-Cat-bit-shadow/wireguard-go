@@ -591,11 +591,6 @@ func (device *Device) RoutineReadFromTUN(id int, queue tun.Reader) {
 		// shared read slab: s4 padding can be up to 65535 bytes, more than the
 		// fixed [tun.ReadPacketSpacing] headroom, and content padding / random
 		// trailers need up to a UDP window of tailroom.
-		//
-		// The decision is made per read batch, not once when the routine starts:
-		// NewDevice starts the reader before IpcSet has configured the device, so
-		// a value cached at start-up would miss the first configuration.
-		awgLayout := device.awgTransportLayout()
 		if bufHandedOff {
 			if buf == smallBuf {
 				smallBuf.decRef()
@@ -610,6 +605,14 @@ func (device *Device) RoutineReadFromTUN(id int, queue tun.Reader) {
 
 		// read packets
 		count, readErr = queue.Read(fullSizeBuf.slab, packets)
+		// The layout decision belongs to the batch that was just read, not to
+		// the moment before Read blocked. NewDevice starts this reader before
+		// IpcSet has configured the device, and Read can block for the whole
+		// idle period while an AWG update lands. A value taken before Read was
+		// the pre-configuration layout: AWG data packets were then stored in
+		// the shared slab as non-owned, padding 0 elements, and RoutineEncryption
+		// dropped the first batch once the current s4 made relocation impossible.
+		awgLayout := device.awgTransportLayout()
 		if !awgLayout && copyPacketBufIfFits(smallBuf, fullSizeBuf, packets[:count]) {
 			buf = smallBuf
 		}
