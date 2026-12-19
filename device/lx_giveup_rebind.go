@@ -115,6 +115,15 @@ func (device *Device) selfHealRebind(trigger string, peers ...*Peer) bool {
 	if device.isClosed() {
 		return false
 	}
+	// BindUpdate() closes the bind and returns nil without opening anything while the device is
+	// down (idle-suspend, or a consumer that took it down after its own bind failure). Scheduling
+	// the self-heal there would log a successful reopen for a socket that never existed and spend
+	// the shared debounce window; the up transition belongs to the device's owner. A trigger that
+	// races Down after this check is still possible, but a device already down is refused here
+	// without consuming the window.
+	if !device.isUp() {
+		return false
+	}
 	now := time.Now().Unix()
 	last := device.giveUpRebind.last.Load()
 	if now-last < int64(RekeyAttemptTime/time.Second) {
