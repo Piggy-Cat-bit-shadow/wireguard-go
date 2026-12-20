@@ -93,34 +93,51 @@ func TestR9CloseWhileParkedWriterFinishesPromptly(t *testing.T) {
 	if peer == nil {
 		t.Fatal("no peer")
 	}
-	world.bindS.armBlock()
-	packets := make([][]byte, 1152)
-	for i := range packets {
-		packets[i] = fxbIPv4Packet(1000+i, fxbIPR1, 256)
+	// Let the probe's own releaseOutboundPackets finish before we set the cap,
+	// otherwise that release can lower the counter below max and the writer
+	// would not park.
+	settled := time.Now().Add(2 * time.Second)
+	for peer.queuedOutboundPackets.Load() != 0 && time.Now().Before(settled) {
+		time.Sleep(time.Millisecond)
 	}
+	if q := peer.queuedOutboundPackets.Load(); q != 0 {
+		t.Fatalf("queuedOutboundPackets=%d after probe did not settle", q)
+	}
+	// Park the writer at the documented cap directly. Building the backlog
+	// with a blocked Bind.Send would hold device.net.RLock inside SendBuffers
+	// on Linux and block Device.Close at BindClose's net.Lock before it can
+	// reach Peer.Stop; that is an artifact of a synchronously blocked fake
+	// Send, not the shutdown path under test.
+	peer.queuedOutboundPackets.Store(maxQueuedOutboundPackets)
+	packets := [][]byte{fxbIPv4Packet(1000, fxbIPR1, 256)}
 	done := make(chan struct{})
 	go func() {
 		peer.WritePackets(packets)
 		close(done)
 	}()
-	select {
-	case <-world.bindS.blocked:
-	case <-time.After(10 * time.Second):
-		t.Fatal("no blocked Send")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		peer.outboundSpace.Lock()
+		parked := peer.outboundSpace.ready != nil
+		peer.outboundSpace.Unlock()
+		if parked {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("writer never parked")
+		}
+		time.Sleep(time.Millisecond)
 	}
 	closed := make(chan struct{})
 	go func() {
 		world.sender.Close()
 		close(closed)
 	}()
-	// Unblock the fake Send after Close has certainly begun. The parked writer
-	// must have been woken by Peer.Stop, not wait for this release.
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close did not wake the parked WritePackets writer (or Close deadlocked)")
 	}
-	world.bindS.unblock()
 	select {
 	case <-closed:
 	case <-time.After(10 * time.Second):

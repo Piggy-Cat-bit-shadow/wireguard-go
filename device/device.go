@@ -56,6 +56,7 @@ type Device struct {
 		fwmark        uint32 // mark value (0 = disabled)
 		brokenRoaming bool
 		rebindPending atomic.Bool
+		bindUpdating  atomic.Bool
 	}
 
 	staticIdentity struct {
@@ -1152,6 +1153,14 @@ func (device *Device) BindSetMark(mark uint32) error {
 // receive paths that report conn.ErrRebindRequired run under the net read
 // lock or are waited for by closeBindLocked.
 func (device *Device) scheduleBindUpdate() {
+	if device.net.bindUpdating.Load() {
+		// A BindUpdate is already reopening the bind. An error from a
+		// receiver/sender on the socket being closed refers to the generation
+		// that BindUpdate is replacing right now; scheduling another reopen
+		// would run after the fresh socket is installed and replace it again
+		// outside any consumer lease. Coalesce into the in-progress update.
+		return
+	}
 	if !device.net.rebindPending.CompareAndSwap(false, true) {
 		return
 	}
@@ -1167,6 +1176,8 @@ func (device *Device) scheduleBindUpdate() {
 func (device *Device) BindUpdate() error {
 	device.net.Lock()
 	defer device.net.Unlock()
+	device.net.bindUpdating.Store(true)
+	defer device.net.bindUpdating.Store(false)
 
 	// close existing sockets
 	if err := closeBindLocked(device); err != nil {
@@ -1200,6 +1211,13 @@ func (device *Device) BindUpdate() error {
 	if netc.fwmark != 0 {
 		err = netc.bind.SetMark(netc.fwmark)
 		if err != nil {
+			// The new bind and route listener are already open, but no receive
+			// routine has been installed yet. Close what this call opened so the
+			// error path does not leak a socket/listener with no owner. Keep
+			// netc.port so a retry requests the same port.
+			if closeErr := closeBindLocked(device); closeErr != nil {
+				return errors.Join(err, closeErr)
+			}
 			return err
 		}
 	}
@@ -1212,6 +1230,10 @@ func (device *Device) BindUpdate() error {
 	device.peers.RUnlock()
 
 	// start receiving routines
+	// The new receivers are about to become the current socket; an
+	// ErrRebindRequired from them (after this point) is a new failure and must
+	// be allowed to schedule another update.
+	device.net.bindUpdating.Store(false)
 	device.net.stopping.Add(len(recvFns))
 	device.queue.decryption.wg.Add(len(recvFns)) // each RoutineReceiveIncoming goroutine writes to device.queue.decryption
 	device.queue.handshake.wg.Add(len(recvFns))  // each RoutineReceiveIncoming goroutine writes to device.queue.handshake
