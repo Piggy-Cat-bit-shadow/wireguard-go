@@ -174,13 +174,30 @@ func (device *Device) RoutineReceiveIncoming(recvName string, maxBatchSize int, 
 			// fixed-size handshake messages, the AWG 3.x random trailer
 			packet = packet[padding:]
 			if msgType != MessageTransportType {
+				// Unmask the full fixed message before choosing its wire size:
+				// with random trailers a classical handshake may be as large as
+				// its post-quantum hybrid counterpart. MAC1 is the classification
+				// discriminator between the two candidates (full consume still
+				// performs the AEAD/static/timestamp/state checks before auth).
+				if cip != nil {
+					applyHash(packet[:8], packet[:8], headerHash)
+					cip.XORKeyStream(packet[8:], packet[8:])
+				}
+				if device.randomTrailers.Load() && msgType == MessageInitiationType &&
+					msgSize == MessageHybridInitiationSize &&
+					len(packet) >= MessageInitiationSize && device.cookieChecker.CheckMAC1(packet[:MessageInitiationSize]) {
+					msgSize = MessageInitiationSize
+				} else if device.randomTrailers.Load() && msgType == MessageResponseType &&
+					msgSize == MessageHybridResponseSize &&
+					len(packet) >= MessageResponseSize && device.cookieChecker.CheckMAC1(packet[:MessageResponseSize]) {
+					msgSize = MessageResponseSize
+				}
 				packet = packet[:msgSize]
-			}
-
-			// unmask the first 8 bytes (type + sender/receiver index) with the
-			// keystream already drawn; the cipher continues from byte 8 below
-			if cip != nil {
+			} else if cip != nil {
+				// unmask the first 8 bytes (type + sender/receiver index) with
+				// the keystream already drawn; transport body stays untouched.
 				applyHash(packet[:8], packet[:8], headerHash)
+				cip.XORKeyStream(packet[8:MessageTransportHeaderSize], packet[8:MessageTransportHeaderSize])
 			}
 
 			switch msgType {
@@ -194,10 +211,6 @@ func (device *Device) RoutineReceiveIncoming(recvName string, maxBatchSize int, 
 				if len(packet) < MessageTransportSize {
 					continue
 				}
-				if cip != nil {
-					cip.XORKeyStream(packet[8:MessageTransportHeaderSize], packet[8:MessageTransportHeaderSize])
-				}
-
 				// lookup key pair
 
 				value := entry
@@ -254,24 +267,15 @@ func (device *Device) RoutineReceiveIncoming(recvName string, maxBatchSize int, 
 				if len(packet) != MessageInitiationSize && len(packet) != MessageHybridInitiationSize {
 					continue
 				}
-				if cip != nil {
-					cip.XORKeyStream(packet[8:], packet[8:])
-				}
 
 			case MessageResponseType:
 				if len(packet) != MessageResponseSize && len(packet) != MessageHybridResponseSize {
 					continue
 				}
-				if cip != nil {
-					cip.XORKeyStream(packet[8:], packet[8:])
-				}
 
 			case MessageCookieReplyType:
 				if len(packet) != MessageCookieReplySize {
 					continue
-				}
-				if cip != nil {
-					cip.XORKeyStream(packet[8:], packet[8:])
 				}
 
 			default:
