@@ -262,10 +262,8 @@ func (p *Peer) SetHybridHandshake(hybrid bool) {
 // buffers must be preceded by MessageEncapsulatingTransportSize number of
 // bytes.
 func (peer *Peer) SendBuffers(buffers [][]byte) error {
-	peer.device.net.RLock()
-	defer peer.device.net.RUnlock()
-
-	if peer.device.isClosed() {
+	sendTo, closed := peer.device.sendTarget()
+	if closed {
 		return nil
 	}
 
@@ -281,7 +279,7 @@ func (peer *Peer) SendBuffers(buffers [][]byte) error {
 	}
 	peer.endpoint.Unlock()
 
-	err := peer.device.net.sendTo(int(peer.flowID), buffers, endpoint, MessageEncapsulatingTransportSize)
+	err := sendTo(int(peer.flowID), buffers, endpoint, MessageEncapsulatingTransportSize)
 	if err == nil {
 		var totalLen uint64
 		for _, b := range buffers {
@@ -671,10 +669,8 @@ func (peer *Peer) resolveEndpoints() []conn.Endpoint {
 // sendHandshakeBuffers sends buffers to the peer's current endpoint and every
 // candidate. It succeeds when at least one endpoint accepted the send.
 func (peer *Peer) sendHandshakeBuffers(buffers [][]byte, candidates []conn.Endpoint) error {
-	peer.device.net.RLock()
-	defer peer.device.net.RUnlock()
-
-	if peer.device.isClosed() {
+	sendTo, closed := peer.device.sendTarget()
+	if closed {
 		return nil
 	}
 
@@ -710,7 +706,7 @@ func (peer *Peer) sendHandshakeBuffers(buffers [][]byte, candidates []conn.Endpo
 	var firstErr error
 	sent := false
 	for _, endpoint := range endpoints {
-		err := peer.device.net.sendTo(int(peer.flowID), buffers, endpoint, MessageEncapsulatingTransportSize)
+		err := sendTo(int(peer.flowID), buffers, endpoint, MessageEncapsulatingTransportSize)
 		if err == nil {
 			sent = true
 			peer.txBytes.Add(totalLen)

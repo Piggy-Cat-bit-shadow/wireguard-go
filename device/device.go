@@ -1253,3 +1253,14 @@ func (device *Device) BindClose() error {
 	device.net.Unlock()
 	return err
 }
+
+// sendTarget snapshots the immutable send closure without retaining the net
+// lock across Bind.Send. BindUpdate/BindClose need net.Lock to call
+// Bind.Close, which is what unblocks a send that is waiting for socket
+// writability (or another blocking Bind); holding the read lock across
+// Bind.Send would prevent Close/Down from ever reaching that Close.
+func (device *Device) sendTarget() (sendTo func(flow int, bufs [][]byte, ep conn.Endpoint, offset int) error, closed bool) {
+	device.net.RLock()
+	defer device.net.RUnlock()
+	return device.net.sendTo, device.isClosed()
+}
