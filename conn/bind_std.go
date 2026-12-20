@@ -147,6 +147,10 @@ func NewStdNetBind(externalControl control.Func, opts ...Option) Bind {
 type StdNetEndpoint struct {
 	// AddrPort is the endpoint destination.
 	netip.AddrPort
+	// srcMu protects src. Send paths can read the cached source concurrently
+	// with ClearSrc (peer send path or route-change invalidation); the lock is
+	// only held for the short copy/truncate and never across Bind.Send.
+	srcMu sync.RWMutex
 	// src is the current sticky source address and interface index, if
 	// supported. Typically this is a PKTINFO structure from/for control
 	// messages, see unix.PKTINFO for an example.
@@ -164,6 +168,12 @@ func (*StdNetBind) ParseEndpoint(s string) (Endpoint, error) {
 }
 
 func (e *StdNetEndpoint) ClearSrc() {
+	e.srcMu.Lock()
+	e.clearSrcLocked()
+	e.srcMu.Unlock()
+}
+
+func (e *StdNetEndpoint) clearSrcLocked() {
 	if e.src != nil {
 		// Truncate src, no need to reallocate.
 		e.src = e.src[:0]
