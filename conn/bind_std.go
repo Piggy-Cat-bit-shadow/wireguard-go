@@ -652,21 +652,43 @@ func (s *StdNetBind) SendTo(flow int, bufs [][]byte, endpoint Endpoint, offset i
 retry:
 	if offload {
 		n := coalesceMessages(ua, standardEndpoint, bufs, offset, *msgs, setGSOSize)
-		err = s.send(sock, (*msgs)[:n])
+		var sent int
+		sent, err = s.send(sock, (*msgs)[:n])
 		if err != nil && offload && errShouldDisableUDPGSO(err) {
 			offload = false
 			sock.txOffload.Store(false)
-			// Reset aggregation before retrying.
+			// A sendmmsg that returns n>0 together with EIO has already accepted
+			// the first n coalesced messages. Retrying the whole batch without
+			// GSO would send their datagrams a second time. Count the original
+			// datagrams those messages carried (one Buffers entry per datagram)
+			// and only resend the suffix that was not accepted.
+			consumed := 0
+			for i := 0; i < sent && i < n; i++ {
+				consumed += len((*msgs)[i].Buffers)
+			}
+			if consumed > len(bufs) {
+				consumed = len(bufs)
+			}
+			// Reset aggregation before retrying (or reusing the pool).
 			for i := range n {
 				clear((*msgs)[i].Buffers[1:])
 				(*msgs)[i].Buffers = (*msgs)[i].Buffers[:1]
 			}
 			retried = true
-			goto retry
+			if consumed == 0 {
+				goto retry
+			}
+			if consumed < len(bufs) {
+				preparePlainMessages(*msgs, bufs[consumed:], offset, ua, standardEndpoint)
+				_, err = s.send(sock, (*msgs)[:len(bufs)-consumed])
+			} else {
+				// The partial error arrived after every datagram was accepted.
+				err = nil
+			}
 		}
 	} else {
 		preparePlainMessages(*msgs, bufs, offset, ua, standardEndpoint)
-		err = s.send(sock, (*msgs)[:len(bufs)])
+		_, err = s.send(sock, (*msgs)[:len(bufs)])
 	}
 	if retried {
 		return ErrUDPGSODisabled{onLaddr: sock.conn.LocalAddr().String(), RetryErr: err}
@@ -712,32 +734,38 @@ func reservedClearArmed(reserved [3]byte) bool {
 	return reserved != [3]byte{}
 }
 
-func (s *StdNetBind) send(sock *stdNetSocket, msgs []ipv6.Message) error {
+// send returns how many messages the kernel accepted. On Linux/android a
+// sendmmsg can return a positive count together with an error; that count is
+// what lets SendTo's GSO fallback avoid resending datagrams already accepted.
+func (s *StdNetBind) send(sock *stdNetSocket, msgs []ipv6.Message) (sent int, err error) {
 	var (
-		n     int
-		err   error
-		start int
+		n int
 	)
 	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
 		for {
-			n, err = sock.pc.WriteBatch(msgs[start:], 0)
-			if err != nil || n == len(msgs[start:]) {
+			n, err = sock.pc.WriteBatch(msgs[sent:], 0)
+			sent += n
+			if err != nil || sent == len(msgs) {
 				break
 			}
-			start += n
 		}
 	} else {
 		if supportsMsgX {
-			return s.sendMsgX(sock, msgs)
+			err = s.sendMsgX(sock, msgs)
+			if err != nil {
+				return 0, err
+			}
+			return len(msgs), nil
 		}
 		for _, msg := range msgs {
 			_, _, err = sock.conn.WriteMsgUDP(msg.Buffers[0], msg.OOB, msg.Addr.(*net.UDPAddr))
 			if err != nil {
 				break
 			}
+			sent++
 		}
 	}
-	return err
+	return sent, err
 }
 
 const (

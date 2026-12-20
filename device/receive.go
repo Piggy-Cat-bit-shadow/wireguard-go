@@ -124,17 +124,6 @@ func (device *Device) RoutineReceiveIncoming(recvName string, maxBatchSize int, 
 			bufDirty = false
 		}
 		count, err = recv(buf.slab, packets)
-		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				return
-			}
-			device.log.Verbosef("Failed to receive %s packet: %v", recvName, err)
-			if errors.Is(err, conn.ErrRebindRequired) {
-				device.scheduleBindUpdate()
-				return
-			}
-			continue // Pacing is the Bind's responsibility; see [conn.ReceiveFunc].
-		}
 
 		// handle each packet in the batch
 		for _, meta := range packets[:count] {
@@ -316,6 +305,22 @@ func (device *Device) RoutineReceiveIncoming(recvName string, maxBatchSize int, 
 		for peer, elemsContainer := range elemsByPeer {
 			peer.queueInboundIfRunning(elemsContainer)
 			delete(elemsByPeer, peer)
+		}
+		// A ReceiveFunc may return valid packets together with an error: most
+		// concretely fillReceivedPackets returns the packets already split from
+		// a GRO datagram plus io.ErrShortBuffer when the batch slice was too
+		// small for the remaining segments. Process count first, then handle
+		// the error, so those valid packets are not discarded with the error.
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			device.log.Verbosef("Failed to receive %s packet: %v", recvName, err)
+			if errors.Is(err, conn.ErrRebindRequired) {
+				device.scheduleBindUpdate()
+				return
+			}
+			continue // Pacing is the Bind's responsibility; see [conn.ReceiveFunc].
 		}
 	}
 }
