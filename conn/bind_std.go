@@ -484,8 +484,17 @@ func (s *stdNetSocket) receiveIP(
 			rem = rem[end:]
 		}
 		numMsgs, err = s.pc.ReadBatch((*msgs)[:usedMsgs], 0)
-		if err != nil {
-			return 0, err
+		// x/net's Linux recvmmsg wrapper returns -1 on a syscall error (the
+		// raw syscall return value), while a successful partial batch returns
+		// the positive count. Only a positive count is a valid message slice.
+		if numMsgs <= 0 {
+			if err != nil {
+				return 0, err
+			}
+			numMsgs = 0
+		}
+		if numMsgs > usedMsgs {
+			numMsgs = usedMsgs
 		}
 	} else {
 		msg := &(*msgs)[0]
@@ -497,7 +506,17 @@ func (s *stdNetSocket) receiveIP(
 		}
 		numMsgs = 1
 	}
-	return fillReceivedPackets((*msgs)[:numMsgs], maxDatagramSize, packets, s.rxOffload, getGSOSize)
+	n, fillErr := fillReceivedPackets((*msgs)[:numMsgs], maxDatagramSize, packets, s.rxOffload, getGSOSize)
+	if err != nil {
+		// A batch read can return messages together with an error (recvmmsg
+		// partial success). Keep the valid prefix and the error: the caller
+		// processes count before handling the error.
+		if fillErr != nil {
+			err = errors.Join(err, fillErr)
+		}
+		return n, err
+	}
+	return n, fillErr
 }
 
 func socketName(family string, i, total int) string {
@@ -744,7 +763,11 @@ func (s *StdNetBind) send(sock *stdNetSocket, msgs []ipv6.Message) (sent int, er
 	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
 		for {
 			n, err = sock.pc.WriteBatch(msgs[sent:], 0)
-			sent += n
+			// x/net's Linux sendmmsg wrapper returns -1 with errno on a
+			// syscall error; only a positive count names accepted messages.
+			if n > 0 {
+				sent += n
+			}
 			if err != nil || sent == len(msgs) {
 				break
 			}
